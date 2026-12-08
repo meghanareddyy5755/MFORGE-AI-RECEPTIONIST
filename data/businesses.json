@@ -1,0 +1,275 @@
+[
+  {
+    "id": "smilecare_dental",
+    "name": "SmileCare Dental Studio, Hyderabad",
+    "category": "Dental Clinic & Aesthetic Dentistry",
+    "owner_email": "meghanareddyy5755@gmail.com",
+    "location": {
+      "address": "Plot 42, Road No. 36, Jubilee Hills, Hyderabad, Telangana 500033",
+      "landmark": "Opposite Metro Pillar C1584, near Peddamma Gudi Metro Station",
+      "city": "Hyderabad"
+    },
+    "contact": {
+      "phone": "+91 40 2355 8899",
+      "whatsapp": "+91 98490 55899",
+      "email": "care@smilecarehyderabad.in"
+    },
+    "hours": {
+      "monday_to_saturday": "9:30 AM – 8:30 PM",
+      "sunday": "10:00 AM – 2:00 PM (By prior appointment only)",
+      "lunch_break": "1:30 PM – 2:30 PM"
+    },
+    "slot_duration_minutes": 30,
+    "working_hours": {
+      "monday": {"open": "09:30", "close": "20:30", "break_start": "13:30", "break_end": "14:30"},
+      "tuesday": {"open": "09:30", "close": "20:30", "break_start": "13:30", "break_end": "14:30"},
+      "wednesday": {"open": "09:30", "close": "20:30", "break_start": "13:30", "break_end": "14:30"},
+      "thursday": {"open": "09:30", "close": "20:30", "break_start": "13:30", "break_end": "14:30"},
+      "friday": {"open": "09:30", "close": "20:30", "break_start": "13:30", "break_end": "14:30"},
+      "saturday": {"open": "09:30", "close": "20:30", "break_start": "13:30", "break_end": "14:30"},
+      "sunday": {"open": "10:00", "close": "14:00"},
+      "closed_days": []
+    },
+    "services": [
+      {
+        "name": "Dental Consultation & Digital X-Ray",
+        "price_inr": 500,
+        "duration_mins": 20,
+        "description": "Comprehensive oral examination with digital RVG X-ray and treatment plan."
+      },
+      {
+        "name": "Ultrasonic Scaling & Polishing (Teeth Cleaning)",
+        "price_inr": 1500,
+        "duration_mins": 40,
+        "description": "Gentle plaque and tartar removal followed by stain polishing."
+      },
+      {
+        "name": "Laser Teeth Whitening (In-Clinic)",
+        "price_inr": 8500,
+        "duration_mins": 60,
+        "description": "Single-session Philips Zoom / laser whitening up to 6 shades brighter."
+      },
+      {
+        "name": "Tooth-Colored Composite Filling",
+        "price_inr": 1800,
+        "duration_mins": 30,
+        "description": "Aesthetic BPA-free resin restoration per tooth (price range ₹1,800 – ₹2,800 depending on cavity depth)."
+      },
+      {
+        "name": "Painless Root Canal Treatment (RCT)",
+        "price_inr": 5500,
+        "duration_mins": 60,
+        "description": "Single-sitting rotary endodontic root canal (anterior/premolar ₹5,500; molar ₹7,000). Crown billed separately."
+      },
+      {
+        "name": "Zirconia Dental Crown",
+        "price_inr": 9500,
+        "duration_mins": 45,
+        "description": "Metal-free German Zirconia crown with 5-year clinic warranty."
+      },
+      {
+        "name": "Dental Implant (Titanium)",
+        "price_inr": 28000,
+        "duration_mins": 90,
+        "description": "FDA-approved titanium implant with abutment (crown included in ₹28,000 – ₹38,000 packages)."
+      },
+      {
+        "name": "Clear Aligners (Smile Makeover)",
+        "price_inr": 65000,
+        "duration_mins": 45,
+        "description": "Custom 3D-scanned clear aligner trays starting from ₹65,000 for mild-to-moderate alignment."
+      },
+      {
+        "name": "Wisdom Tooth Extraction (Surgical)",
+        "price_inr": 4500,
+        "duration_mins": 45,
+        "description": "Impacted wisdom tooth removal under local anesthesia; simple extraction is ₹1,500."
+      }
+    ],
+    "doctors": [
+      {
+        "name": "Dr. Ananya Rao",
+        "qualification": "MDS (Endodontics & Conservative Dentistry)",
+        "experience_years": 11,
+        "specialization": "Painless Root Canal, Cosmetic Fillings & Smile Design",
+        "availability": "Monday to Saturday, 9:30 AM – 6:30 PM"
+      },
+      {
+        "name": "Dr. Karthik Reddy",
+        "qualification": "MDS (Prosthodontics & Implantology)",
+        "experience_years": 14,
+        "specialization": "Dental Implants, Zirconia Crowns & Full-Mouth Rehabilitation",
+        "availability": "Monday to Saturday, 11:00 AM – 8:30 PM"
+      },
+      {
+        "name": "Dr. Meera Kulkarni",
+        "qualification": "MDS (Orthodontics)",
+        "experience_years": 8,
+        "specialization": "Clear Aligners, Ceramic Braces & Teen Orthodontics",
+        "availability": "Tuesday, Thursday, Saturday & Sunday, 10:00 AM – 2:00 PM"
+      }
+    ],
+    "policies": {
+      "consultation_adjustment": "The ₹500 consultation fee is adjusted against treatment bills above ₹3,000 done on the same day.",
+      "cancellation_rescheduling": "Appointments can be rescheduled or cancelled free of charge at least 4 hours prior to the slot.",
+      "walk_ins": "Walk-ins are welcome, though prior appointments are given priority. Sunday visits are strictly by appointment.",
+      "payment_methods": "UPI (GPay, PhonePe, Paytm), Credit/Debit Cards, Cash, and 0% EMI via Bajaj Finserv on treatments above ₹15,000.",
+      "late_arrival": "Slots are held for up to 15 minutes; later arrivals may be accommodated in the next available window.",
+      "hygiene": "7-step Class-B autoclave sterilization protocol for all instruments."
+    },
+    "faqs": [
+      {
+        "question": "Is parking available?",
+        "answer": "Yes, complimentary valet and basement car/two-wheeler parking are available at Plot 42."
+      },
+      {
+        "question": "Do you accept health insurance?",
+        "answer": "Most Indian health insurance policies exclude routine outpatient dental care, but we provide GST invoices and medical certificates for corporate reimbursement."
+      },
+      {
+        "question": "Is Root Canal painful?",
+        "answer": "No, we use computerized local anesthesia and rotary endodontics so the procedure is virtually painless, and most cases finish in a single sitting."
+      },
+      {
+        "question": "Do you treat children?",
+        "answer": "Yes, children above 4 years are seen for preventive checkups, fillings, and orthodontic assessments."
+      }
+    ]
+  },
+  {
+    "id": "glowcraft_salon",
+    "name": "GlowCraft Skin & Salon, Hyderabad",
+    "category": "Luxury Salon, Skin Aesthetics & Bridal Studio",
+    "owner_email": "meghanareddyy5755@gmail.com",
+    "location": {
+      "address": "2nd Floor, Aura Arcade, Road No. 12, Banjara Hills, Hyderabad, Telangana 500034",
+      "landmark": "Next to KBR Park North Gate, above Blue Tokai Coffee",
+      "city": "Hyderabad"
+    },
+    "contact": {
+      "phone": "+91 40 2331 7744",
+      "whatsapp": "+91 91210 77440",
+      "email": "bookings@glowcrafthyd.com"
+    },
+    "hours": {
+      "tuesday_to_sunday": "10:00 AM – 9:00 PM",
+      "monday": "Closed (Weekly off)",
+      "last_service_entry": "8:00 PM for express services; 7:00 PM for facials, keratin & hair color"
+    },
+    "slot_duration_minutes": 30,
+    "working_hours": {
+      "monday": null,
+      "tuesday": {"open": "10:00", "close": "21:00"},
+      "wednesday": {"open": "10:00", "close": "21:00"},
+      "thursday": {"open": "10:00", "close": "21:00"},
+      "friday": {"open": "10:00", "close": "21:00"},
+      "saturday": {"open": "10:00", "close": "21:00"},
+      "sunday": {"open": "10:00", "close": "21:00"},
+      "closed_days": ["monday"]
+    },
+    "services": [
+      {
+        "name": "Signature Haircut & Blow-Dry (Women)",
+        "price_inr": 1200,
+        "duration_mins": 45,
+        "description": "Consultation, relaxing hair wash, precision cut, and signature blow-dry by a Senior Stylist (Creative Director cut is ₹1,800)."
+      },
+      {
+        "name": "Executive Haircut & Styling (Men)",
+        "price_inr": 700,
+        "duration_mins": 35,
+        "description": "Tailored cut, wash, scalp massage, and styling."
+      },
+      {
+        "name": "Global Hair Color / Balayage",
+        "price_inr": 4500,
+        "duration_mins": 150,
+        "description": "Ammonia-free L'Oreal INOA / Olaplex-protected color (starts at ₹4,500 for shoulder-length; ₹6,500 for waist-length)."
+      },
+      {
+        "name": "Keratin / Cysteine Smoothing Treatment",
+        "price_inr": 5500,
+        "duration_mins": 150,
+        "description": "Formaldehyde-free frizz control & shine therapy lasting 4–5 months (₹5,500 – ₹8,000 based on hair length)."
+      },
+      {
+        "name": "HydraGlow Medi-Facial",
+        "price_inr": 3500,
+        "duration_mins": 60,
+        "description": "6-step hydradermabrasion, gentle extraction, LED therapy, and hyaluronic infusion for instant radiance."
+      },
+      {
+        "name": "Korean Glass Skin Facial",
+        "price_inr": 4200,
+        "duration_mins": 75,
+        "description": "Deep hydration peptides, cryo-globe sculpting, and barrier-repair mask."
+      },
+      {
+        "name": "Bridal HD Makeup & Hair Package",
+        "price_inr": 18000,
+        "duration_mins": 180,
+        "description": "In-studio bridal HD makeup, hairstyling, saree/dupatta draping, and pre-bridal skin prep consultation (Airbrush upgrade ₹24,000)."
+      },
+      {
+        "name": "Spa Manicure & Pedicure Combo",
+        "price_inr": 1800,
+        "duration_mins": 75,
+        "description": "Cuticle care, sea-salt exfoliation, paraffin mask, reflexology massage, and regular polish (Gel polish add-on ₹600)."
+      },
+      {
+        "name": "Full Body Aromatherapy Relaxation Massage",
+        "price_inr": 2600,
+        "duration_mins": 60,
+        "description": "Soothing Swedish-style massage with warm lavender or lemongrass essential oils."
+      }
+    ],
+    "doctors": [
+      {
+        "name": "Neha Sharma",
+        "qualification": "Creative Director & Master Hair Colorist (12 yrs exp)",
+        "experience_years": 12,
+        "specialization": "Balayage, Precision Cuts & Bridal Hair Design",
+        "availability": "Wednesday to Sunday, 11:00 AM – 8:00 PM"
+      },
+      {
+        "name": "Dr. Sana Fatima",
+        "qualification": "Certified Aesthetician & Cosmetologist",
+        "experience_years": 9,
+        "specialization": "HydraGlow Medi-Facials, Chemical Peels & Korean Glass Skin Treatments",
+        "availability": "Tuesday to Sunday, 10:30 AM – 7:30 PM"
+      },
+      {
+        "name": "Rohan Verma",
+        "qualification": "Senior Men's Grooming & Keratin Specialist",
+        "experience_years": 7,
+        "specialization": "Men's Styling, Beard Sculpting & Keratin/Cysteine Treatments",
+        "availability": "Tuesday to Sunday, 10:00 AM – 9:00 PM"
+      }
+    ],
+    "policies": {
+      "booking_advance": "Bridal packages require a 30% booking advance. Regular salon appointments require no advance payment.",
+      "cancellation_rescheduling": "Please inform us at least 3 hours before your slot to reschedule. Bridal advances are transferable to another date within 60 days but non-refundable.",
+      "mondays_closed": "The salon is closed every Monday for deep sanitization and staff training.",
+      "payment_methods": "UPI (GPay, PhonePe, Paytm), Credit/Debit Cards, and Cash. Prices are exclusive of 18% GST on salon & aesthetic services.",
+      "patch_test": "A complimentary 24-hour skin patch test is recommended before first-time hair coloring or facial peels."
+    },
+    "faqs": [
+      {
+        "question": "Do you offer home service for bridal makeup?",
+        "answer": "Studio bridal makeup is ₹18,000. Venue/outstation travel requests require custom availability confirmation from our bridal coordinator."
+      },
+      {
+        "question": "Are your products cruelty-free and authentic?",
+        "answer": "Yes, we exclusively use authentic salon-grade L'Oreal Professionnel, Olaplex, Dermalogica, and K-beauty formulations."
+      },
+      {
+        "question": "Is parking available at Aura Arcade?",
+        "answer": "Yes, free valet parking is available outside Aura Arcade on Road No. 12."
+      },
+      {
+        "question": "Are prices inclusive of GST?",
+        "answer": "Listed service prices are base prices; 18% GST applies as per standard government regulations."
+      }
+    ]
+  }
+]
