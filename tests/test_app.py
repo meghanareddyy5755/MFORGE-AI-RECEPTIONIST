@@ -442,13 +442,17 @@ def test_omniroute_tool_calling_loop_and_structured_extraction(test_client):
 
     dental = get_business_by_id("smilecare_dental")
     assert dental is not None
+    target_dt = now_in_ist() + timedelta(days=1)
+    if target_dt.weekday() == 6:
+        target_dt += timedelta(days=1)
+    target_date = target_dt.strftime("%Y-%m-%d")
 
     # Step 1 iteration 1: model calls get_available_slots
     tc1 = SimpleNamespace(
         id="call_1",
         function=SimpleNamespace(
             name="get_available_slots",
-            arguments=json.dumps({"business_id": "smilecare_dental", "date_str": "2026-12-10"}),
+            arguments=json.dumps({"business_id": "smilecare_dental", "date_str": target_date}),
         ),
     )
     resp_iter1 = SimpleNamespace(
@@ -465,7 +469,7 @@ def test_omniroute_tool_calling_loop_and_structured_extraction(test_client):
                     "customer_name": "Priya Nair",
                     "customer_phone": "9876543210",
                     "service": "Laser Teeth Whitening (In-Clinic)",
-                    "date_str": "2026-12-10",
+                    "date_str": target_date,
                     "time_slot": "11:00",
                 }
             ),
@@ -478,13 +482,13 @@ def test_omniroute_tool_calling_loop_and_structured_extraction(test_client):
     # Step 1 iteration 3: single-pass final JSON response (no extra Step 2 call)
     final_json = json.dumps(
         {
-            "reply_text": "Confirmed! Your Laser Teeth Whitening is booked for 2026-12-10 at 11:00 AM.",
+            "reply_text": f"Confirmed! Your Laser Teeth Whitening is booked for {target_date} at 11:00 AM.",
             "customer_name": "Priya Nair",
             "customer_phone": "9876543210",
             "service_requested": "Laser Teeth Whitening (In-Clinic)",
             "lead_status": "Booked",
             "save_lead": True,
-            "lead_summary": "Booked Laser Teeth Whitening for Priya Nair on 2026-12-10 at 11:00.",
+            "lead_summary": f"Booked Laser Teeth Whitening for Priya Nair on {target_date} at 11:00.",
         }
     )
     resp_iter3 = SimpleNamespace(
@@ -525,7 +529,7 @@ def test_omniroute_tool_calling_loop_and_structured_extraction(test_client):
         ):
             result = generate_receptionist_reply(
                 business=dental,
-                message="Book Laser Teeth Whitening on 2026-12-10 at 11:00 AM. I'm Priya Nair, 9876543210.",
+                message=f"Book Laser Teeth Whitening on {target_date} at 11:00 AM. I'm Priya Nair, 9876543210.",
                 history=[],
                 db=db,
                 session_id="omni-sess-1",
@@ -534,8 +538,8 @@ def test_omniroute_tool_calling_loop_and_structured_extraction(test_client):
         assert captured_init == {
             "base_url": "http://localhost:20128/v1",
             "api_key": "omni-secret-key",
-            "timeout": 45.0,
-            "max_retries": 2,
+            "timeout": 12.0,
+            "max_retries": 0,
         }
         assert result.lead_status == "Booked"
         assert result.customer_phone == "9876543210"
@@ -546,8 +550,8 @@ def test_omniroute_tool_calling_loop_and_structured_extraction(test_client):
         assert len(calls) == 3
         assert calls[0].kwargs["model"] == "receptionist-chain"
         assert calls[0].kwargs["tool_choice"] == "auto"
-        assert calls[0].kwargs["max_tokens"] == 450
-        assert calls[0].kwargs["temperature"] == 0.3
+        assert calls[0].kwargs["max_tokens"] == 260
+        assert calls[0].kwargs["temperature"] == 0.25
         assert len(calls[0].kwargs["tools"]) == 5
         assert "response_format" not in calls[0].kwargs
         assert "response_format" not in calls[2].kwargs
@@ -953,6 +957,7 @@ def test_v4_voice_sanitizer_and_component_html():
             language="en-IN",
             reply_id="sess-1:2",
             audio_base64="SUQzdummyMP3==",
+            tts_base_url="http://127.0.0.1:8000",
         )
 
     mock_html.assert_called_once()
@@ -965,6 +970,8 @@ def test_v4_voice_sanitizer_and_component_html():
     assert "1500 rupees" in html_out
     assert "data:audio/mp3;base64," in html_out
     assert "SUQzdummyMP3==" in html_out
+    assert "http://127.0.0.1:8000/tts?text=" in html_out
+    assert "stream=true" in html_out
     assert "continuous = true" in html_out
     assert "interimResults = true" in html_out
     assert "committedTranscript" in html_out
@@ -1023,7 +1030,7 @@ def test_v4_edge_tts_synthesis_and_chat_audio_base64(test_client):
         failed = asyncio.run(synthesize_speech_base64("Test failure", language="en-IN"))
     assert failed is None
 
-    # POST /chat and GET /tts include audio_base64
+    # POST /chat returns immediately without invoking TTS (audio_base64 is None); GET /tts serves JSON or MP3 stream
     client, _ = test_client
     turn = ReceptionistAIResponse(
         reply_text="Scaling costs ₹1,500.",
@@ -1031,6 +1038,7 @@ def test_v4_edge_tts_synthesis_and_chat_audio_base64(test_client):
         lead_status="Inquiry",
         save_lead=False,
     )
+    captured_calls.clear()
     with (
         patch("backend.tts_service.edge_tts.Communicate", FakeCommunicate),
         patch("backend.main.generate_receptionist_reply", return_value=turn),
@@ -1046,11 +1054,44 @@ def test_v4_edge_tts_synthesis_and_chat_audio_base64(test_client):
             },
         )
         assert chat_resp.status_code == 200
-        assert chat_resp.json()["audio_base64"] == b64_in
+        assert chat_resp.json()["audio_base64"] is None
+        assert len(captured_calls) == 0
 
         tts_resp = client.get("/tts", params={"text": "Welcome!", "lang": "en-IN"})
         assert tts_resp.status_code == 200
         assert tts_resp.json()["audio_base64"] == b64_in
+
+        tts_stream_resp = client.get(
+            "/tts",
+            params={"text": "Welcome!", "lang": "en-IN", "stream": "true"},
+        )
+        assert tts_stream_resp.status_code == 200
+        assert tts_stream_resp.headers["content-type"].startswith("audio/mpeg")
+        assert tts_stream_resp.content == b"FAKE_MP3_HEADER_PAYLOAD"
+
+
+def test_history_window_trimmed_to_last_eight_messages():
+    from backend.ai_service import MAX_HISTORY_MESSAGES, _build_contents, _build_openai_messages
+    from backend.schemas import ChatMessage
+
+    assert MAX_HISTORY_MESSAGES == 8
+    history = [
+        ChatMessage(role="user" if i % 2 == 0 else "assistant", content=f"turn-{i}")
+        for i in range(14)
+    ]
+
+    openai_msgs = _build_openai_messages("sys", history, "latest-msg")
+    # 1 system + 8 history + 1 latest = 10
+    assert len(openai_msgs) == 10
+    assert openai_msgs[0]["role"] == "system"
+    assert [m["content"] for m in openai_msgs[1:-1]] == [f"turn-{i}" for i in range(6, 14)]
+    assert openai_msgs[-1]["content"] == "latest-msg"
+
+    gemini_contents = _build_contents(history, "latest-msg")
+    # 8 history + 1 latest = 9
+    assert len(gemini_contents) == 9
+    assert [c.parts[0].text for c in gemini_contents[:-1]] == [f"turn-{i}" for i in range(6, 14)]
+    assert gemini_contents[-1].parts[0].text == "latest-msg"
 
 
 def test_v4_frontend_zero_pandas_and_health_v4(test_client):

@@ -80,11 +80,11 @@ def sanitize_text_for_speech(text: Optional[str]) -> str:
     return cleaned.strip(" ,")
 
 
-async def synthesize_speech_base64(
+async def synthesize_speech_bytes(
     text: str,
     language: str = "en-IN",
-) -> Optional[str]:
-    """Synthesize natural neural MP3 audio via edge-tts and return base64 string."""
+) -> Optional[bytes]:
+    """Synthesize natural neural MP3 audio bytes via edge-tts."""
     clean_text = sanitize_text_for_speech(text)
     if not clean_text:
         return None
@@ -107,6 +107,15 @@ async def synthesize_speech_base64(
         return None
 
     raw_bytes = audio_buffer.getvalue()
+    return raw_bytes if raw_bytes else None
+
+
+async def synthesize_speech_base64(
+    text: str,
+    language: str = "en-IN",
+) -> Optional[str]:
+    """Synthesize natural neural MP3 audio via edge-tts and return base64 string."""
+    raw_bytes = await synthesize_speech_bytes(text, language=language)
     if not raw_bytes:
         return None
     return base64.b64encode(raw_bytes).decode("ascii")

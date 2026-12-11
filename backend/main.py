@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Optional
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, status
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Response, status
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy.orm import Session
 
@@ -50,9 +50,8 @@ from backend.scheduler import (
     reschedule_appointment as scheduler_reschedule_appointment,
 )
 from backend.tts_service import (
-    sanitize_text_for_speech,
     synthesize_speech_base64,
-    synthesize_speech_base64_sync,
+    synthesize_speech_bytes,
 )
 from backend.schemas import (
     AppointmentOut,
@@ -202,8 +201,18 @@ def create_business(payload: BusinessCreateRequest) -> dict:
 async def text_to_speech(
     text: str = Query(..., min_length=1, max_length=2000),
     lang: str = Query(default="en-IN"),
-) -> dict:
-    """Synthesize neural MP3 audio (base64) for a text message."""
+    stream: bool = Query(default=False),
+):
+    """Synthesize neural MP3 audio via edge-tts (base64 JSON or raw audio/mpeg stream)."""
+    if stream:
+        audio_bytes = await synthesize_speech_bytes(text, language=lang)
+        if not audio_bytes:
+            return Response(status_code=204)
+        return Response(
+            content=audio_bytes,
+            media_type="audio/mpeg",
+            headers={"Cache-Control": "no-store"},
+        )
     audio_b64 = await synthesize_speech_base64(text, language=lang)
     return {"audio_base64": audio_b64, "language": lang}
 
@@ -358,11 +367,6 @@ def chat_with_receptionist(
             db_bind=db_bind,
         )
 
-    audio_base64 = synthesize_speech_base64_sync(
-        sanitize_text_for_speech(ai_result.reply_text),
-        language=payload.language,
-    )
-
     return ChatResponse(
         reply_text=ai_result.reply_text,
         customer_name=ai_result.customer_name,
@@ -377,7 +381,7 @@ def chat_with_receptionist(
         lead_id=lead_id,
         confirmation_id=confirmation_id,
         whatsapp_receipt_url=whatsapp_receipt_url,
-        audio_base64=audio_base64,
+        audio_base64=None,
     )
 
 

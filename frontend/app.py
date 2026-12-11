@@ -139,19 +139,7 @@ def init_business_chat_state(business: dict[str, Any]) -> None:
         st.session_state["chats"][biz_id] = [
             {"role": "assistant", "content": welcome_text}
         ]
-        locale = str(st.session_state.get("voice_locale", "en-IN"))
-        try:
-            tts_resp = requests.get(
-                f"{BACKEND_URL}/tts",
-                params={"text": welcome_text, "lang": locale},
-                timeout=8,
-            )
-            if tts_resp.ok:
-                st.session_state["latest_audio_base64"][biz_id] = tts_resp.json().get("audio_base64")
-            else:
-                st.session_state["latest_audio_base64"][biz_id] = None
-        except Exception:
-            st.session_state["latest_audio_base64"][biz_id] = None
+        st.session_state["latest_audio_base64"][biz_id] = None
 
     if biz_id not in st.session_state["latest_telemetry"]:
         st.session_state["latest_telemetry"][biz_id] = None
@@ -315,6 +303,7 @@ def render_receptionist_tab(business: dict[str, Any]) -> None:
             language=str(st.session_state.get("voice_locale", "en-IN")),
             reply_id=reply_id,
             audio_base64=st.session_state.get("latest_audio_base64", {}).get(biz_id),
+            tts_base_url=BACKEND_URL,
         )
 
         pending = st.session_state.pop("pending_prompt", None)

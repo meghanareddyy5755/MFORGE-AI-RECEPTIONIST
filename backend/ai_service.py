@@ -211,7 +211,7 @@ STRICT OPERATIONAL RULES:
    - Set `save_lead` to true whenever `customer_name` or `customer_phone` is known, OR whenever `lead_status` is "Ready to Book", "Booked", or "Needs Human".
    - Write a clear, concise 1-sentence `lead_summary` summarizing what the customer wants, the confirmed booking details, or why escalation is needed.
 8. TONE & CONCISE SPOKEN FORMAT:
-   - Be warm, polite, and concise: reply in 1 to 2 short, direct sentences (under 35 words) so replies arrive almost instantaneously and neural audio plays smoothly."""
+   - Be warm, polite, and concise: reply in 1 to 2 crisp sentences (under 30 words) so replies arrive immediately and neural audio plays smoothly."""
 
 
 def _build_thinking_config(model_name: str) -> types.ThinkingConfig:
@@ -221,10 +221,13 @@ def _build_thinking_config(model_name: str) -> types.ThinkingConfig:
     return types.ThinkingConfig(thinking_budget=1024)
 
 
+MAX_HISTORY_MESSAGES = 8
+
+
 def _build_contents(history: list[ChatMessage], latest_message: str) -> list[types.Content]:
-    """Convert chat history + latest message into Gemini Content turns."""
+    """Convert recent chat history + latest message into Gemini Content turns."""
     contents: list[types.Content] = []
-    for msg in history:
+    for msg in history[-MAX_HISTORY_MESSAGES:]:
         gemini_role = "model" if msg.role == "assistant" else "user"
         text = msg.content.strip()
         if not text:
@@ -249,9 +252,9 @@ def _build_openai_messages(
     history: list[ChatMessage],
     latest_message: str,
 ) -> list[dict[str, Any]]:
-    """Convert system instruction, history, and latest message into OpenAI chat messages."""
+    """Convert system instruction, recent history, and latest message into OpenAI chat messages."""
     messages: list[dict[str, Any]] = [{"role": "system", "content": system_instruction}]
-    for msg in history:
+    for msg in history[-MAX_HISTORY_MESSAGES:]:
         text = msg.content.strip()
         if not text:
             continue
@@ -612,8 +615,8 @@ def _run_omniroute_turn(
     client = OpenAI(
         base_url=base_url,
         api_key=api_key,
-        timeout=45.0,
-        max_retries=2,
+        timeout=12.0,
+        max_retries=0,
     )
 
     compact_example = (
@@ -628,7 +631,7 @@ def _run_omniroute_turn(
         "return ONLY a single valid JSON object (no markdown fences) matching this shape:\n"
         f"{compact_example}\n"
         'Allowed `lead_status` values: "Inquiry", "Ready to Book", "Booked", "Needs Human".\n'
-        "Keep `reply_text` concise (1 to 2 short spoken sentences)."
+        "Keep `reply_text` to 1 to 2 crisp sentences (under 30 words)."
     )
 
     messages = _build_openai_messages(single_pass_system, history, message)
@@ -641,8 +644,8 @@ def _run_omniroute_turn(
             messages=messages,
             tools=openai_tools,
             tool_choice="auto",
-            temperature=0.3,
-            max_tokens=450,
+            temperature=0.25,
+            max_tokens=260,
         )
 
         choice_msg = completion.choices[0].message
@@ -715,15 +718,15 @@ def _run_omniroute_turn(
             model=model_name,
             messages=retry_messages,
             response_format={"type": "json_object"},
-            temperature=0.2,
-            max_tokens=450,
+            temperature=0.25,
+            max_tokens=260,
         )
     except openai.BadRequestError:
         retry_resp = client.chat.completions.create(
             model=model_name,
             messages=retry_messages,
-            temperature=0.2,
-            max_tokens=450,
+            temperature=0.25,
+            max_tokens=260,
         )
 
     raw_json = (getattr(retry_resp.choices[0].message, "content", None) or "").strip()
@@ -777,8 +780,8 @@ def _run_gemini_turn(
                         system_instruction=system_instruction,
                         tools=tools,
                         thinking_config=_build_thinking_config(model_name),
-                        temperature=0.3,
-                        max_output_tokens=450,
+                        temperature=0.25,
+                        max_output_tokens=260,
                     ),
                 )
             )

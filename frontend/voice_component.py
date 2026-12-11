@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from typing import Optional
+from urllib.parse import quote
 
 import streamlit.components.v1 as components
 
@@ -49,14 +50,23 @@ def build_voice_controls_html(
     language: str = "en-IN",
     reply_id: str = "",
     audio_base64: Optional[str] = None,
+    tts_base_url: Optional[str] = None,
 ) -> str:
     """Generate HTML/CSS/JS with edge-tts MP3 playback, SpeechSynthesis fallback, and continuous mic."""
     sanitized_reply = sanitize_text_for_speech(latest_assistant_reply)
+    active_lang = language or "en-IN"
+    tts_stream_url = ""
+    if tts_base_url and sanitized_reply:
+        tts_stream_url = (
+            f"{tts_base_url.rstrip('/')}/tts"
+            f"?text={quote(sanitized_reply)}&lang={quote(active_lang)}&stream=true"
+        )
     reply_js = json.dumps(sanitized_reply)
     auto_speak_js = json.dumps(bool(auto_speak))
-    language_js = json.dumps(language or "en-IN")
+    language_js = json.dumps(active_lang)
     reply_id_js = json.dumps(reply_id or "")
     audio_b64_js = json.dumps(audio_base64 or "")
+    tts_stream_url_js = json.dumps(tts_stream_url)
 
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -151,6 +161,7 @@ def build_voice_controls_html(
       const LANGUAGE = {language_js};
       const REPLY_ID = {reply_id_js};
       const AUDIO_BASE64 = {audio_b64_js};
+      const TTS_STREAM_URL = {tts_stream_url_js};
 
       const micBtn = document.getElementById("micBtn");
       const replayBtn = document.getElementById("replayBtn");
@@ -344,21 +355,31 @@ def build_voice_controls_html(
 
       function playReplyAudio() {{
         stopSpeech();
-        if (AUDIO_BASE64) {{
-          const audio = new Audio("data:audio/mp3;base64," + AUDIO_BASE64);
+        const audioSrc = AUDIO_BASE64
+          ? ("data:audio/mp3;base64," + AUDIO_BASE64)
+          : TTS_STREAM_URL;
+        if (audioSrc) {{
+          const audio = new Audio(audioSrc);
           currentAudio = audio;
           hostWin.__mforgeCurrentAudio = audio;
+          let fellBack = false;
+          function fallbackToBrowserVoice() {{
+            if (fellBack) return;
+            fellBack = true;
+            if (currentAudio === audio) currentAudio = null;
+            if (hostWin.__mforgeCurrentAudio === audio) hostWin.__mforgeCurrentAudio = null;
+            if (LATEST_REPLY) {{
+              speakFallback(LATEST_REPLY);
+            }}
+          }}
           audio.onended = function() {{
             if (currentAudio === audio) currentAudio = null;
             if (hostWin.__mforgeCurrentAudio === audio) hostWin.__mforgeCurrentAudio = null;
           }};
+          audio.onerror = fallbackToBrowserVoice;
           const playPromise = audio.play();
           if (playPromise && typeof playPromise.catch === "function") {{
-            playPromise.catch(function() {{
-              if (LATEST_REPLY) {{
-                speakFallback(LATEST_REPLY);
-              }}
-            }});
+            playPromise.catch(fallbackToBrowserVoice);
           }}
           return;
         }}
@@ -367,11 +388,11 @@ def build_voice_controls_html(
         }}
       }}
 
-      if (!AUDIO_BASE64 && !LATEST_REPLY) {{
+      if (!AUDIO_BASE64 && !TTS_STREAM_URL && !LATEST_REPLY) {{
         replayBtn.disabled = true;
       }}
 
-      if (AUTO_SPEAK && (AUDIO_BASE64 || LATEST_REPLY) && REPLY_ID) {{
+      if (AUTO_SPEAK && (AUDIO_BASE64 || TTS_STREAM_URL || LATEST_REPLY) && REPLY_ID) {{
         if (hostWin.__mforgeLastSpokenId !== REPLY_ID) {{
           hostWin.__mforgeLastSpokenId = REPLY_ID;
           playReplyAudio();
@@ -629,6 +650,7 @@ def render_voice_controls(
     language: str = "en-IN",
     reply_id: str = "",
     audio_base64: Optional[str] = None,
+    tts_base_url: Optional[str] = None,
 ) -> str:
     """Render the neural + Web Speech voice bar in Streamlit and return its HTML."""
     html_code = build_voice_controls_html(
@@ -637,6 +659,7 @@ def render_voice_controls(
         language=language,
         reply_id=reply_id,
         audio_base64=audio_base64,
+        tts_base_url=tts_base_url,
     )
     components.html(html_code, height=96)
     return html_code
