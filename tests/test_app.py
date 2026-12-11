@@ -349,7 +349,7 @@ def test_ai_service_two_step_flow_and_system_prompt():
     ):
         result = generate_receptionist_reply(
             business=dental,
-            message="What slots do you have tomorrow?",
+            message="Hi, I am Priya. Can you check tomorrow slots for Teeth Cleaning?",
             history=[],
         )
 
@@ -371,11 +371,12 @@ def test_ai_service_two_step_flow_and_system_prompt():
     assert step2_cfg.response_schema is ReceptionistAIResponse
     assert step2_cfg.response_mime_type == "application/json"
 
-    # Non-keepalive httpx.Client configured in HttpOptions with 25s read timeout
+    # Non-keepalive httpx.Client configured in HttpOptions with strict 4.5s timeout
     http_opts = captured_http_options["http_options"]
     assert http_opts is not None
     assert http_opts.httpx_client is not None
-    assert http_opts.httpx_client.timeout.read == 25.0
+    assert http_opts.httpx_client.timeout.read == 4.5
+    assert http_opts.timeout == 4500
     assert http_opts.headers.get("Connection") == "close"
 
 
@@ -413,7 +414,7 @@ def test_ai_service_retries_winerror_10054_and_transient_errors():
     ):
         result = generate_receptionist_reply(
             business=dental,
-            message="Any slots today?",
+            message="How much is a root canal consultation?",
             history=[],
         )
 
@@ -431,7 +432,7 @@ def test_ai_service_retries_winerror_10054_and_transient_errors():
     ):
         generate_receptionist_reply(
             business=dental,
-            message="Any slots today?",
+            message="How much is a root canal consultation?",
             history=[],
         )
 
@@ -447,21 +448,9 @@ def test_omniroute_tool_calling_loop_and_structured_extraction(test_client):
         target_dt += timedelta(days=1)
     target_date = target_dt.strftime("%Y-%m-%d")
 
-    # Step 1 iteration 1: model calls get_available_slots
-    tc1 = SimpleNamespace(
-        id="call_1",
-        function=SimpleNamespace(
-            name="get_available_slots",
-            arguments=json.dumps({"business_id": "smilecare_dental", "date_str": target_date}),
-        ),
-    )
-    resp_iter1 = SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[tc1]))]
-    )
-
-    # Step 1 iteration 2: model calls book_appointment
-    tc2 = SimpleNamespace(
-        id="call_2",
+    # Single-pass booking turn: OmniRoute returns book_appointment tool call and response formats directly without a 2nd LLM call
+    tc_book = SimpleNamespace(
+        id="call_book_1",
         function=SimpleNamespace(
             name="book_appointment",
             arguments=json.dumps(
@@ -475,39 +464,12 @@ def test_omniroute_tool_calling_loop_and_structured_extraction(test_client):
             ),
         ),
     )
-    resp_iter2 = SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[tc2]))]
-    )
-
-    # Step 1 iteration 3: single-pass final JSON response (no extra Step 2 call)
-    final_json = json.dumps(
-        {
-            "reply_text": f"Confirmed! Your Laser Teeth Whitening is booked for {target_date} at 11:00 AM.",
-            "customer_name": "Priya Nair",
-            "customer_phone": "9876543210",
-            "service_requested": "Laser Teeth Whitening (In-Clinic)",
-            "lead_status": "Booked",
-            "save_lead": True,
-            "lead_summary": f"Booked Laser Teeth Whitening for Priya Nair on {target_date} at 11:00.",
-        }
-    )
-    resp_iter3 = SimpleNamespace(
-        choices=[
-            SimpleNamespace(
-                message=SimpleNamespace(
-                    content=final_json,
-                    tool_calls=None,
-                )
-            )
-        ]
+    resp_book = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=[tc_book]))]
     )
 
     mock_openai_instance = MagicMock()
-    mock_openai_instance.chat.completions.create.side_effect = [
-        resp_iter1,
-        resp_iter2,
-        resp_iter3,
-    ]
+    mock_openai_instance.chat.completions.create.side_effect = [resp_book]
     captured_init = {}
 
     def fake_openai_cls(*, base_url, api_key, timeout, max_retries):
@@ -538,7 +500,7 @@ def test_omniroute_tool_calling_loop_and_structured_extraction(test_client):
         assert captured_init == {
             "base_url": "http://localhost:20128/v1",
             "api_key": "omni-secret-key",
-            "timeout": 12.0,
+            "timeout": 4.5,
             "max_retries": 0,
         }
         assert result.lead_status == "Booked"
@@ -547,14 +509,13 @@ def test_omniroute_tool_calling_loop_and_structured_extraction(test_client):
         assert "11:00 AM" in result.reply_text
 
         calls = mock_openai_instance.chat.completions.create.call_args_list
-        assert len(calls) == 3
+        assert len(calls) == 1
         assert calls[0].kwargs["model"] == "receptionist-chain"
         assert calls[0].kwargs["tool_choice"] == "auto"
         assert calls[0].kwargs["max_tokens"] == 260
         assert calls[0].kwargs["temperature"] == 0.25
         assert len(calls[0].kwargs["tools"]) == 5
         assert "response_format" not in calls[0].kwargs
-        assert "response_format" not in calls[2].kwargs
 
         # Verify SQLite persistence from OmniRoute tool call
         appt = db.query(Appointment).filter(Appointment.id == result.confirmation_id).first()
@@ -643,27 +604,13 @@ def test_omniroute_empty_or_truncated_retries_and_falls_back_to_gemini():
     dental = get_business_by_id("smilecare_dental")
     assert dental is not None
 
-    # Scenario A: truncated `{ "reply` on tool-enabled call triggers single retry without tools
+    # Scenario A: truncated `{ "reply` without Gemini skips OmniRoute retries and returns crisp local FAQ fallback
     truncated_resp = SimpleNamespace(
         choices=[SimpleNamespace(message=SimpleNamespace(content='{ "reply', tool_calls=None))]
     )
-    clean_retry_json = json.dumps(
-        {
-            "reply_text": "Dental consultation is ₹500.",
-            "customer_name": None,
-            "customer_phone": None,
-            "service_requested": "Dental Consultation & Digital X-Ray",
-            "lead_status": "inquiry",
-            "save_lead": False,
-            "lead_summary": "Asked about consultation fee.",
-        }
-    )
-    retry_resp = SimpleNamespace(
-        choices=[SimpleNamespace(message=SimpleNamespace(content=clean_retry_json, tool_calls=None))]
-    )
 
     mock_openai = MagicMock()
-    mock_openai.chat.completions.create.side_effect = [truncated_resp, retry_resp]
+    mock_openai.chat.completions.create.side_effect = [truncated_resp]
     env_omni_only = {"OMNIROUTE_API_KEY": "omni-secret-key"}
 
     with (
@@ -676,18 +623,17 @@ def test_omniroute_empty_or_truncated_retries_and_falls_back_to_gemini():
             history=[],
         )
 
-    assert res_a.reply_text == "Dental consultation is ₹500."
+    assert res_a.execution_path == "local_fallback"
+    assert "500" in res_a.reply_text
     assert res_a.lead_status == "Inquiry"
-    assert mock_openai.chat.completions.create.call_count == 2
-    assert "tools" in mock_openai.chat.completions.create.call_args_list[0].kwargs
-    assert "tools" not in mock_openai.chat.completions.create.call_args_list[1].kwargs
+    assert mock_openai.chat.completions.create.call_count == 1
 
-    # Scenario B: empty OmniRoute response + empty retry falls back cleanly to Gemini
+    # Scenario B: empty OmniRoute response immediately falls back once to Gemini (no OmniRoute retry loop)
     empty_resp = SimpleNamespace(
         choices=[SimpleNamespace(message=SimpleNamespace(content="", tool_calls=None))]
     )
     mock_openai.chat.completions.create.reset_mock()
-    mock_openai.chat.completions.create.side_effect = [empty_resp, empty_resp]
+    mock_openai.chat.completions.create.side_effect = [empty_resp]
 
     gemini_step1 = SimpleNamespace(text="Dental consultation is ₹500.")
     gemini_step2 = SimpleNamespace(
@@ -718,7 +664,149 @@ def test_omniroute_empty_or_truncated_retries_and_falls_back_to_gemini():
         )
 
     assert res_b.reply_text == "Dental consultation is ₹500."
+    assert res_b.execution_path == "gemini_fallback"
+    assert mock_openai.chat.completions.create.call_count == 1
     assert mock_models.generate_content.call_count == 2
+
+
+def test_instant_greeting_fast_path_and_singleton_client(test_client, capsys):
+    from backend.ai_service import _OPENAI_CLIENT_CACHE, generate_receptionist_reply
+
+    client, _ = test_client
+    dental = get_business_by_id("smilecare_dental")
+    assert dental is not None
+
+    mock_openai_cls = MagicMock(side_effect=AssertionError("External LLM should not be called on greetings"))
+    with patch("backend.ai_service.OpenAI", mock_openai_cls):
+        for greeting in ("Hi", "Hello!!", "  Namaste, ", "Good morning!"):
+            resp = client.post(
+                "/chat",
+                json={
+                    "business_id": "smilecare_dental",
+                    "session_id": "sess-greet",
+                    "message": greeting,
+                    "history": [],
+                },
+            )
+            assert resp.status_code == 200
+            body = resp.json()
+            assert "SmileCare Dental Studio" in body["reply_text"]
+            assert body["lead_status"] == "Inquiry"
+            assert body["save_lead"] is False
+            assert body["lead_saved"] is False
+            assert mock_openai_cls.call_count == 0
+
+    captured = capsys.readouterr()
+    assert "[TIMING] path=greeting_fast_path elapsed_ms=" in captured.out
+
+    # Greeting + booking intent must NOT take the greeting fast-path, and client is pooled as a singleton
+    _OPENAI_CLIENT_CACHE.clear()
+    single_json = json.dumps(
+        {
+            "reply_text": "Scaling costs ₹1,500. Share a date to check slots.",
+            "customer_name": None,
+            "customer_phone": None,
+            "service_requested": "Ultrasonic Scaling & Polishing (Teeth Cleaning)",
+            "lead_status": "Inquiry",
+            "save_lead": False,
+            "lead_summary": "Asked about teeth cleaning.",
+        }
+    )
+    pooled_instance = MagicMock()
+    pooled_instance.chat.completions.create.side_effect = [
+        SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=single_json, tool_calls=None))]),
+        SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=single_json, tool_calls=None))]),
+    ]
+    pooled_factory = MagicMock(return_value=pooled_instance)
+    env_omni = {
+        "OMNIROUTE_API_KEY": "omni-secret-key",
+        "OMNIROUTE_BASE_URL": "http://localhost:20128/v1",
+        "OMNIROUTE_MODEL": "receptionist-chain",
+    }
+    with (
+        patch("backend.ai_service.os.getenv", side_effect=lambda k, d="": env_omni.get(k, d)),
+        patch("backend.ai_service.OpenAI", pooled_factory),
+    ):
+        r1 = generate_receptionist_reply(
+            business=dental,
+            message="Hi, I want to book teeth cleaning",
+            history=[],
+        )
+        r2 = generate_receptionist_reply(
+            business=dental,
+            message="How much is a root canal?",
+            history=[],
+        )
+
+    assert r1.execution_path == "omniroute"
+    assert r2.execution_path == "omniroute"
+    assert pooled_factory.call_count == 1
+    assert pooled_factory.call_args.kwargs["timeout"] == 4.5
+    assert pooled_factory.call_args.kwargs["max_retries"] == 0
+    assert pooled_instance.chat.completions.create.call_count == 2
+
+
+def test_slot_availability_fast_path_without_llm(test_client, capsys):
+    client, SessionLocal = test_client
+    dental = get_business_by_id("smilecare_dental")
+    assert dental is not None
+
+    tomorrow_str = (now_in_ist() + timedelta(days=1)).strftime("%Y-%m-%d")
+
+    with SessionLocal() as db:
+        expected_slots_before = get_available_slots("smilecare_dental", tomorrow_str, db=db)
+        if expected_slots_before:
+            first_slot = expected_slots_before[0]
+            booked = book_appointment(
+                business_id="smilecare_dental",
+                customer_name="Slot Check User",
+                customer_phone="9876500001",
+                service="Dental Consultation & Digital X-Ray",
+                date_str=tomorrow_str,
+                time_slot=first_slot,
+                db=db,
+            )
+            assert booked["success"] is True
+
+    mock_openai_cls = MagicMock(side_effect=AssertionError("OmniRoute should not be called on slot_fast_path"))
+    mock_gemini_cls = MagicMock(side_effect=AssertionError("Gemini should not be called on slot_fast_path"))
+
+    with (
+        patch("backend.ai_service.OpenAI", mock_openai_cls),
+        patch("backend.ai_service.genai.Client", mock_gemini_cls),
+    ):
+        resp = client.post(
+            "/chat",
+            json={
+                "business_id": "smilecare_dental",
+                "session_id": "sess-slot-fast",
+                "message": "What slots are open tomorrow?",
+                "history": [],
+            },
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["lead_status"] == "Inquiry"
+        assert body["save_lead"] is False
+        assert body["lead_saved"] is False
+        assert "SmileCare Dental Studio" in body["reply_text"]
+        if len(expected_slots_before) >= 2:
+            from backend.ai_service import _format_12h_slot
+
+            assert _format_12h_slot(expected_slots_before[0]) not in body["reply_text"]
+            assert _format_12h_slot(expected_slots_before[1]) in body["reply_text"]
+        assert mock_openai_cls.call_count == 0
+        assert mock_gemini_cls.call_count == 0
+
+        # Ensure a booking intent message does NOT trigger slot_fast_path
+        from backend.ai_service import _detect_slot_availability_date
+
+        assert _detect_slot_availability_date("What slots are open tomorrow?") == tomorrow_str
+        assert _detect_slot_availability_date("Book a slot tomorrow at 11:00 AM, my phone is 9876543210") is None
+        assert _detect_slot_availability_date("Reschedule my slot tomorrow") is None
+
+    captured = capsys.readouterr()
+    assert "[TIMING] path=slot_fast_path elapsed_ms=" in captured.out
 
 
 def test_whatsapp_url_formatting():

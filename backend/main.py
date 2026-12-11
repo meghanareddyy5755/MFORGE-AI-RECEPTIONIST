@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import time
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Optional
@@ -224,165 +225,176 @@ def chat_with_receptionist(
     db: Session = Depends(get_db),
 ) -> ChatResponse:
     """Handle a customer message, run AI + scheduler tools, upsert lead, and dispatch alerts."""
-    business = get_business_by_id(payload.business_id)
-    if not business:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Business '{payload.business_id}' not found.",
-        )
-
+    req_start = time.perf_counter()
+    exec_path = "error"
     try:
-        ai_result = generate_receptionist_reply(
-            business=business,
-            message=payload.message,
-            history=payload.history,
-            db=db,
-            session_id=payload.session_id,
+        business = get_business_by_id(payload.business_id)
+        if not business:
+            exec_path = "not_found"
+            raise HTTPException(
+                status_code=404,
+                detail=f"Business '{payload.business_id}' not found.",
+            )
+
+        try:
+            ai_result = generate_receptionist_reply(
+                business=business,
+                message=payload.message,
+                history=payload.history,
+                db=db,
+                session_id=payload.session_id,
+            )
+        except AIConfigurationError as exc:
+            exec_path = "config_error"
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except AIServiceError as exc:
+            exec_path = "ai_error"
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        exec_path = getattr(ai_result, "execution_path", "ai")
+
+        lead_saved = False
+        lead_id: Optional[int] = None
+        confirmation_id: Optional[int] = getattr(ai_result, "confirmation_id", None)
+        whatsapp_receipt_url: Optional[str] = None
+
+        should_upsert = bool(
+            ai_result.customer_phone
+            or ai_result.customer_name
+            or ai_result.save_lead
+            or confirmation_id is not None
         )
-    except AIConfigurationError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
-    except AIServiceError as exc:
-        raise HTTPException(status_code=502, detail=str(exc)) from exc
+        if should_upsert:
+            summary_text = ai_result.lead_summary or f"{ai_result.lead_status}: {payload.message[:140]}"
+            saved = upsert_lead(
+                db,
+                business_id=business["id"],
+                business_name=business["name"],
+                session_id=payload.session_id,
+                customer_name=ai_result.customer_name,
+                customer_phone=ai_result.customer_phone,
+                service_requested=ai_result.service_requested,
+                lead_status=ai_result.lead_status,
+                summary=summary_text,
+            )
+            lead_saved = True
+            lead_id = saved.id
 
-    lead_saved = False
-    lead_id: Optional[int] = None
-    confirmation_id: Optional[int] = getattr(ai_result, "confirmation_id", None)
-    whatsapp_receipt_url: Optional[str] = None
+        db_bind = db.get_bind()
+        rescheduled_record = getattr(ai_result, "rescheduled_record", None)
+        cancelled_record = getattr(ai_result, "cancelled_record", None)
 
-    should_upsert = bool(
-        ai_result.customer_phone
-        or ai_result.customer_name
-        or ai_result.save_lead
-        or confirmation_id is not None
-    )
-    if should_upsert:
-        summary_text = ai_result.lead_summary or f"{ai_result.lead_status}: {payload.message[:140]}"
-        saved = upsert_lead(
-            db,
-            business_id=business["id"],
-            business_name=business["name"],
-            session_id=payload.session_id,
+        if rescheduled_record and rescheduled_record.get("success"):
+            whatsapp_receipt_url = rescheduled_record.get("whatsapp_receipt_url")
+            background_tasks.add_task(
+                notify_booking_updated,
+                business,
+                appointment_id=rescheduled_record["appointment_id"],
+                lead_id=lead_id,
+                customer_name=rescheduled_record["customer_name"],
+                customer_phone=rescheduled_record["customer_phone"],
+                service=rescheduled_record["service"],
+                appointment_date=rescheduled_record["appointment_date"],
+                time_slot=rescheduled_record["time_slot"],
+                previous_date=rescheduled_record.get("previous_date"),
+                previous_time=rescheduled_record.get("previous_time"),
+                db_bind=db_bind,
+            )
+        elif confirmation_id is not None:
+            booked_appt = (
+                db.query(Appointment).filter(Appointment.id == confirmation_id).first()
+            )
+            if booked_appt is not None:
+                whatsapp_receipt_url = build_whatsapp_receipt_url(
+                    phone=booked_appt.customer_phone,
+                    business_name=business["name"],
+                    customer_name=booked_appt.customer_name,
+                    service=booked_appt.service,
+                    appointment_date=booked_appt.appointment_date,
+                    time_slot=booked_appt.time_slot,
+                    confirmation_id=booked_appt.id,
+                )
+                background_tasks.add_task(
+                    notify_booking_confirmed,
+                    business,
+                    appointment_id=booked_appt.id,
+                    lead_id=lead_id,
+                    customer_name=booked_appt.customer_name,
+                    customer_phone=booked_appt.customer_phone,
+                    service=booked_appt.service,
+                    appointment_date=booked_appt.appointment_date,
+                    time_slot=booked_appt.time_slot,
+                    db_bind=db_bind,
+                )
+            else:
+                whatsapp_receipt_url = build_whatsapp_receipt_url(
+                    phone=ai_result.customer_phone,
+                    business_name=business["name"],
+                    customer_name=ai_result.customer_name or "Customer",
+                    service=ai_result.service_requested or "Appointment",
+                    appointment_date="Confirmed",
+                    time_slot="Scheduled",
+                    confirmation_id=confirmation_id,
+                )
+                background_tasks.add_task(
+                    notify_booking_confirmed,
+                    business,
+                    appointment_id=confirmation_id,
+                    lead_id=lead_id,
+                    customer_name=ai_result.customer_name or "Customer",
+                    customer_phone=ai_result.customer_phone or "Not provided",
+                    service=ai_result.service_requested or "Appointment",
+                    appointment_date="Scheduled",
+                    time_slot="Confirmed",
+                    db_bind=db_bind,
+                )
+
+        if cancelled_record and cancelled_record.get("success"):
+            background_tasks.add_task(
+                notify_booking_cancelled,
+                business,
+                appointment_id=cancelled_record["appointment_id"],
+                lead_id=lead_id,
+                customer_name=cancelled_record["customer_name"],
+                customer_phone=cancelled_record["customer_phone"],
+                service=cancelled_record["service"],
+                appointment_date=cancelled_record["appointment_date"],
+                time_slot=cancelled_record["time_slot"],
+                db_bind=db_bind,
+            )
+
+        if ai_result.lead_status == "Needs Human":
+            background_tasks.add_task(
+                notify_escalation_alert,
+                business,
+                lead_id=lead_id,
+                customer_name=ai_result.customer_name,
+                customer_phone=ai_result.customer_phone,
+                service_requested=ai_result.service_requested,
+                lead_summary=ai_result.lead_summary,
+                customer_message=payload.message,
+                db_bind=db_bind,
+            )
+
+        return ChatResponse(
+            reply_text=ai_result.reply_text,
             customer_name=ai_result.customer_name,
             customer_phone=ai_result.customer_phone,
             service_requested=ai_result.service_requested,
             lead_status=ai_result.lead_status,
-            summary=summary_text,
-        )
-        lead_saved = True
-        lead_id = saved.id
-
-    db_bind = db.get_bind()
-    rescheduled_record = getattr(ai_result, "rescheduled_record", None)
-    cancelled_record = getattr(ai_result, "cancelled_record", None)
-
-    if rescheduled_record and rescheduled_record.get("success"):
-        whatsapp_receipt_url = rescheduled_record.get("whatsapp_receipt_url")
-        background_tasks.add_task(
-            notify_booking_updated,
-            business,
-            appointment_id=rescheduled_record["appointment_id"],
-            lead_id=lead_id,
-            customer_name=rescheduled_record["customer_name"],
-            customer_phone=rescheduled_record["customer_phone"],
-            service=rescheduled_record["service"],
-            appointment_date=rescheduled_record["appointment_date"],
-            time_slot=rescheduled_record["time_slot"],
-            previous_date=rescheduled_record.get("previous_date"),
-            previous_time=rescheduled_record.get("previous_time"),
-            db_bind=db_bind,
-        )
-    elif confirmation_id is not None:
-        booked_appt = (
-            db.query(Appointment).filter(Appointment.id == confirmation_id).first()
-        )
-        if booked_appt is not None:
-            whatsapp_receipt_url = build_whatsapp_receipt_url(
-                phone=booked_appt.customer_phone,
-                business_name=business["name"],
-                customer_name=booked_appt.customer_name,
-                service=booked_appt.service,
-                appointment_date=booked_appt.appointment_date,
-                time_slot=booked_appt.time_slot,
-                confirmation_id=booked_appt.id,
-            )
-            background_tasks.add_task(
-                notify_booking_confirmed,
-                business,
-                appointment_id=booked_appt.id,
-                lead_id=lead_id,
-                customer_name=booked_appt.customer_name,
-                customer_phone=booked_appt.customer_phone,
-                service=booked_appt.service,
-                appointment_date=booked_appt.appointment_date,
-                time_slot=booked_appt.time_slot,
-                db_bind=db_bind,
-            )
-        else:
-            whatsapp_receipt_url = build_whatsapp_receipt_url(
-                phone=ai_result.customer_phone,
-                business_name=business["name"],
-                customer_name=ai_result.customer_name or "Customer",
-                service=ai_result.service_requested or "Appointment",
-                appointment_date="Confirmed",
-                time_slot="Scheduled",
-                confirmation_id=confirmation_id,
-            )
-            background_tasks.add_task(
-                notify_booking_confirmed,
-                business,
-                appointment_id=confirmation_id,
-                lead_id=lead_id,
-                customer_name=ai_result.customer_name or "Customer",
-                customer_phone=ai_result.customer_phone or "Not provided",
-                service=ai_result.service_requested or "Appointment",
-                appointment_date="Scheduled",
-                time_slot="Confirmed",
-                db_bind=db_bind,
-            )
-
-    if cancelled_record and cancelled_record.get("success"):
-        background_tasks.add_task(
-            notify_booking_cancelled,
-            business,
-            appointment_id=cancelled_record["appointment_id"],
-            lead_id=lead_id,
-            customer_name=cancelled_record["customer_name"],
-            customer_phone=cancelled_record["customer_phone"],
-            service=cancelled_record["service"],
-            appointment_date=cancelled_record["appointment_date"],
-            time_slot=cancelled_record["time_slot"],
-            db_bind=db_bind,
-        )
-
-    if ai_result.lead_status == "Needs Human":
-        background_tasks.add_task(
-            notify_escalation_alert,
-            business,
-            lead_id=lead_id,
-            customer_name=ai_result.customer_name,
-            customer_phone=ai_result.customer_phone,
-            service_requested=ai_result.service_requested,
+            save_lead=ai_result.save_lead,
             lead_summary=ai_result.lead_summary,
-            customer_message=payload.message,
-            db_bind=db_bind,
+            business_id=business["id"],
+            business_name=business["name"],
+            lead_saved=lead_saved,
+            lead_id=lead_id,
+            confirmation_id=confirmation_id,
+            whatsapp_receipt_url=whatsapp_receipt_url,
+            audio_base64=None,
         )
-
-    return ChatResponse(
-        reply_text=ai_result.reply_text,
-        customer_name=ai_result.customer_name,
-        customer_phone=ai_result.customer_phone,
-        service_requested=ai_result.service_requested,
-        lead_status=ai_result.lead_status,
-        save_lead=ai_result.save_lead,
-        lead_summary=ai_result.lead_summary,
-        business_id=business["id"],
-        business_name=business["name"],
-        lead_saved=lead_saved,
-        lead_id=lead_id,
-        confirmation_id=confirmation_id,
-        whatsapp_receipt_url=whatsapp_receipt_url,
-        audio_base64=None,
-    )
+    finally:
+        elapsed_ms = (time.perf_counter() - req_start) * 1000.0
+        print(f"[TIMING] path={exec_path} elapsed_ms={elapsed_ms:.2f}")
 
 
 @app.get("/leads", response_model=LeadsDashboardResponse)

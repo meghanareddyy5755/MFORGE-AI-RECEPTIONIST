@@ -40,6 +40,47 @@ DEFAULT_MODEL = "gemini-3.5-flash-lite"
 MAX_API_ATTEMPTS = 3  # 1 initial attempt + 2 retries
 BASE_BACKOFF_SECONDS = 0.5
 MAX_TOOL_ITERATIONS = 8
+OMNIROUTE_TIMEOUT_SECONDS = 4.5
+GEMINI_TIMEOUT_SECONDS = 4.5
+
+_OPENAI_CLIENT_CACHE: dict[tuple[str, str], tuple[OpenAI, Any]] = {}
+
+SIMPLE_GREETINGS = frozenset({
+    "hi",
+    "hello",
+    "hey",
+    "namaste",
+    "hii",
+    "helo",
+    "good morning",
+    "good afternoon",
+    "good evening",
+})
+GREETING_BLOCK_INTENT_WORDS = frozenset({
+    "book",
+    "booking",
+    "slot",
+    "slots",
+    "service",
+    "services",
+    "reschedule",
+    "cancel",
+    "appointment",
+    "appointments",
+    "price",
+    "prices",
+    "fee",
+    "fees",
+    "cost",
+})
+SLOT_FAST_PATH_BLOCK_RE = re.compile(
+    r"\b(book|booking|confirm|confirmed|reserve|reschedule|cancel|cancellation|"
+    r"change|move|shift|price|prices|cost|fee|fees|charge|charges|how much|"
+    r"doctor|staff|address|location|where|pain|urgent|angry|complaint|refund|"
+    r"my name|i am|i'm|im)\b"
+)
+SLOT_KEYWORD_RE = re.compile(r"\b(slots?|availability|available|timings?|openings?|open)\b")
+ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 
 
 class AIConfigurationError(RuntimeError):
@@ -56,6 +97,432 @@ class ReceptionistTurnResult(ReceptionistAIResponse):
     confirmation_id: Optional[int] = None
     rescheduled_record: Optional[dict[str, Any]] = None
     cancelled_record: Optional[dict[str, Any]] = None
+    execution_path: str = "ai"
+
+
+def _format_12h_slot(hhmm: str) -> str:
+    """Convert 'HH:MM' to crisp 12-hour format like '11:00 AM' or '2:30 PM'."""
+    try:
+        from datetime import datetime as _dt
+
+        return _dt.strptime(hhmm.strip(), "%H:%M").strftime("%I:%M %p").lstrip("0")
+    except ValueError:
+        return hhmm
+
+
+def _detect_slot_availability_date(message: str) -> Optional[str]:
+    """Return YYYY-MM-DD if message is a pure slot-availability check for today/tomorrow/date."""
+    text = (message or "").strip()
+    if not text:
+        return None
+    if normalize_indian_phone(text) is not None:
+        return None
+
+    msg_lower = " ".join(text.lower().split())
+    if SLOT_FAST_PATH_BLOCK_RE.search(msg_lower):
+        return None
+    if not SLOT_KEYWORD_RE.search(msg_lower):
+        return None
+
+    date_match = ISO_DATE_RE.search(msg_lower)
+    if date_match:
+        candidate = date_match.group(1)
+        try:
+            from datetime import datetime as _dt
+
+            _dt.strptime(candidate, "%Y-%m-%d")
+            return candidate
+        except ValueError:
+            return None
+
+    ist_now = now_in_ist()
+    if re.search(r"\bday after tomorrow\b", msg_lower):
+        return (ist_now + timedelta(days=2)).strftime("%Y-%m-%d")
+    if re.search(r"\btomorrow\b", msg_lower):
+        return (ist_now + timedelta(days=1)).strftime("%Y-%m-%d")
+    if re.search(r"\btoday\b", msg_lower):
+        return ist_now.strftime("%Y-%m-%d")
+    return None
+
+
+def _run_slot_availability_fast_path(
+    *,
+    business: dict[str, Any],
+    target_date: str,
+    db: Optional[Session],
+) -> ReceptionistTurnResult:
+    """Query SQLite slots directly and return an instant 1-2 sentence availability reply."""
+    from datetime import datetime as _dt
+
+    ist_now = now_in_ist()
+    business_id = business["id"]
+    business_name = business.get("name", business_id)
+
+    def _query(session: Session) -> tuple[list[str], Optional[tuple[str, list[str]]]]:
+        slots = scheduler_get_available_slots(business_id, target_date, db=session, now_ist=ist_now)
+        if slots:
+            return slots, None
+        base_dt = _dt.strptime(target_date, "%Y-%m-%d").date()
+        for offset in range(1, 8):
+            next_str = (base_dt + timedelta(days=offset)).strftime("%Y-%m-%d")
+            next_slots = scheduler_get_available_slots(business_id, next_str, db=session, now_ist=ist_now)
+            if next_slots:
+                return [], (next_str, next_slots)
+        return [], None
+
+    if db is not None:
+        slots, next_open = _query(db)
+    else:
+        with SessionLocal() as local_db:
+            slots, next_open = _query(local_db)
+
+    if slots:
+        shown = ", ".join(_format_12h_slot(s) for s in slots[:6])
+        more = f" (+{len(slots) - 6} more)" if len(slots) > 6 else ""
+        reply_text = (
+            f"Open slots at {business_name} on {target_date} IST: {shown}{more}. "
+            "Share your service, name, and 10-digit mobile number to book."
+        )
+    elif next_open is not None:
+        next_date, next_slots = next_open
+        shown = ", ".join(_format_12h_slot(s) for s in next_slots[:5])
+        reply_text = (
+            f"No slots are available on {target_date} at {business_name}. "
+            f"Next open date is {next_date} IST with slots at {shown}."
+        )
+    else:
+        reply_text = (
+            f"No slots are available on {target_date} or the next 7 days at {business_name}."
+        )
+
+    return ReceptionistTurnResult(
+        reply_text=reply_text,
+        customer_name=None,
+        customer_phone=None,
+        service_requested=None,
+        lead_status="Inquiry",
+        save_lead=False,
+        lead_summary=None,
+        execution_path="slot_fast_path",
+    )
+
+
+def _format_tool_turn_response(
+    *,
+    business: dict[str, Any],
+    message: str,
+    tool_state: dict[str, Any],
+    executed_tools: list[tuple[str, dict[str, Any]]],
+) -> ReceptionistAIResponse:
+    """Build a concise structured response directly from tool execution results (single pass)."""
+    business_name = business.get("name", business.get("id", "our clinic"))
+    phone_in_msg = normalize_indian_phone(message)
+    tool_map = {name: out for name, out in executed_tools}
+
+    # 1. Book appointment result
+    if "book_appointment" in tool_map:
+        out = tool_map["book_appointment"]
+        if out.get("success"):
+            slot_12h = _format_12h_slot(out["time_slot"])
+            return ReceptionistAIResponse(
+                reply_text=(
+                    f"Confirmed! Your {out['service']} at {business_name} is booked for "
+                    f"{out['appointment_date']} at {slot_12h} IST (ID #{out['appointment_id']})."
+                ),
+                customer_name=out.get("customer_name"),
+                customer_phone=out.get("customer_phone") or phone_in_msg,
+                service_requested=out.get("service"),
+                lead_status="Booked",
+                save_lead=True,
+                lead_summary=out.get("summary"),
+            )
+        alts = out.get("available_slots") or []
+        alt_hint = (
+            f" Open slots then: {', '.join(_format_12h_slot(s) for s in alts[:4])}."
+            if alts
+            else ""
+        )
+        return ReceptionistAIResponse(
+            reply_text=f"{out.get('error', 'That slot is unavailable.')}{alt_hint}".strip(),
+            customer_phone=phone_in_msg,
+            lead_status="Ready to Book" if phone_in_msg else "Inquiry",
+            save_lead=bool(phone_in_msg),
+            lead_summary=out.get("error"),
+        )
+
+    # 2. Reschedule appointment result
+    if "reschedule_appointment" in tool_map:
+        out = tool_map["reschedule_appointment"]
+        if out.get("success"):
+            slot_12h = _format_12h_slot(out["time_slot"])
+            return ReceptionistAIResponse(
+                reply_text=(
+                    f"Rescheduled! Appointment #{out['appointment_id']} for {out['service']} "
+                    f"is now on {out['appointment_date']} at {slot_12h} IST."
+                ),
+                customer_name=out.get("customer_name"),
+                customer_phone=out.get("customer_phone") or phone_in_msg,
+                service_requested=out.get("service"),
+                lead_status="Booked",
+                save_lead=True,
+                lead_summary=out.get("summary"),
+            )
+        alts = out.get("available_slots") or []
+        alt_hint = (
+            f" Open slots then: {', '.join(_format_12h_slot(s) for s in alts[:4])}."
+            if alts
+            else ""
+        )
+        return ReceptionistAIResponse(
+            reply_text=f"{out.get('error', 'Could not reschedule.')}{alt_hint}".strip(),
+            customer_phone=phone_in_msg,
+            lead_status="Inquiry",
+            save_lead=bool(phone_in_msg),
+            lead_summary=out.get("error"),
+        )
+
+    # 3. Cancel appointment result
+    if "cancel_appointment" in tool_map:
+        out = tool_map["cancel_appointment"]
+        if out.get("success"):
+            slot_12h = _format_12h_slot(out["time_slot"])
+            return ReceptionistAIResponse(
+                reply_text=(
+                    f"Cancelled your {out['service']} appointment (#{out['appointment_id']}) on "
+                    f"{out['appointment_date']} at {slot_12h} IST. Message us anytime to rebook."
+                ),
+                customer_name=out.get("customer_name"),
+                customer_phone=out.get("customer_phone") or phone_in_msg,
+                service_requested=out.get("service"),
+                lead_status="Inquiry",
+                save_lead=True,
+                lead_summary=out.get("summary"),
+            )
+        return ReceptionistAIResponse(
+            reply_text=out.get("error", "No active appointment found for that phone number."),
+            customer_phone=phone_in_msg,
+            lead_status="Inquiry",
+            save_lead=bool(phone_in_msg),
+            lead_summary=out.get("error"),
+        )
+
+    # 4. Availability check result
+    if "get_available_slots" in tool_map:
+        out = tool_map["get_available_slots"]
+        if out.get("error"):
+            return ReceptionistAIResponse(
+                reply_text=out["error"],
+                customer_phone=phone_in_msg,
+                lead_status="Inquiry",
+                save_lead=bool(phone_in_msg),
+            )
+        slots = out.get("available_slots") or []
+        date_str = out.get("date_str", "that date")
+        if slots:
+            shown = ", ".join(_format_12h_slot(s) for s in slots[:6])
+            more = f" (+{len(slots) - 6} more)" if len(slots) > 6 else ""
+            reply_text = (
+                f"Open slots on {date_str} at {business_name}: {shown}{more}. "
+                "Share your service, name, and 10-digit mobile number to book."
+            )
+        else:
+            reply_text = (
+                f"No slots remain on {date_str} at {business_name}. "
+                "Would you like to check another date?"
+            )
+        return ReceptionistAIResponse(
+            reply_text=reply_text,
+            customer_phone=phone_in_msg,
+            lead_status="Ready to Book" if phone_in_msg else "Inquiry",
+            save_lead=bool(phone_in_msg),
+            lead_summary=f"Checked slots for {date_str}.",
+        )
+
+    # 5. Customer upcoming appointments lookup
+    if "get_customer_appointments" in tool_map:
+        out = tool_map["get_customer_appointments"]
+        appts = out.get("appointments") or []
+        if appts:
+            first = appts[0]
+            slot_12h = _format_12h_slot(first["time_slot"])
+            reply_text = (
+                f"Found {len(appts)} upcoming appointment(s): #{first['appointment_id']} "
+                f"{first['service']} on {first['appointment_date']} at {slot_12h} IST."
+            )
+        else:
+            reply_text = f"No upcoming confirmed appointments found at {business_name}."
+        return ReceptionistAIResponse(
+            reply_text=reply_text,
+            customer_phone=normalize_indian_phone(out.get("customer_phone")) or phone_in_msg,
+            lead_status="Inquiry",
+            save_lead=bool(out.get("customer_phone") or phone_in_msg),
+        )
+
+    return ReceptionistAIResponse(
+        reply_text="Done! How else can I assist you today?",
+        customer_phone=phone_in_msg,
+        lead_status="Inquiry",
+        save_lead=bool(phone_in_msg),
+    )
+
+
+def _is_simple_greeting(message: str) -> bool:
+    """Return True if message is purely a short greeting without booking/service intent."""
+    cleaned = " ".join(re.sub(r"[^\w\s]", " ", (message or "").lower()).split())
+    if cleaned not in SIMPLE_GREETINGS:
+        return False
+    return not bool(set(cleaned.split()) & GREETING_BLOCK_INTENT_WORDS)
+
+
+def _get_openai_client(base_url: str, api_key: str) -> OpenAI:
+    """Return a singleton pooled OpenAI client cached by (base_url, api_key)."""
+    cache_key = (base_url, api_key)
+    cached = _OPENAI_CLIENT_CACHE.get(cache_key)
+    if cached is not None and cached[1] is OpenAI:
+        return cached[0]
+
+    client = OpenAI(
+        base_url=base_url,
+        api_key=api_key,
+        timeout=OMNIROUTE_TIMEOUT_SECONDS,
+        max_retries=0,
+    )
+    _OPENAI_CLIENT_CACHE[cache_key] = (client, OpenAI)
+    return client
+
+
+def _build_local_fallback_reply(
+    *,
+    business: dict[str, Any],
+    message: str,
+    db: Optional[Session],
+    tool_state: dict[str, Any],
+) -> ReceptionistAIResponse:
+    """Build a crisp local schedule/FAQ fallback response grounded strictly in business JSON."""
+    name = business.get("name", "our clinic")
+    phone_in_msg = normalize_indian_phone(message)
+    services = business.get("services", [])
+    working_hours = business.get("working_hours", {})
+    open_t = working_hours.get("open", "09:30")
+    close_t = working_hours.get("close", "20:00")
+
+    booked_record = tool_state.get("booked_record")
+    if booked_record and booked_record.get("success"):
+        return ReceptionistAIResponse(
+            reply_text=(
+                f"Your {booked_record['service']} is confirmed on {booked_record['appointment_date']} "
+                f"at {booked_record['time_slot']} IST (ID #{booked_record['appointment_id']})."
+            ),
+            customer_name=booked_record.get("customer_name"),
+            customer_phone=booked_record.get("customer_phone") or phone_in_msg,
+            service_requested=booked_record.get("service"),
+            lead_status="Booked",
+            save_lead=True,
+            lead_summary=booked_record.get("summary"),
+        )
+
+    rescheduled_record = tool_state.get("rescheduled_record")
+    if rescheduled_record and rescheduled_record.get("success"):
+        return ReceptionistAIResponse(
+            reply_text=(
+                f"Your appointment #{rescheduled_record['appointment_id']} is rescheduled to "
+                f"{rescheduled_record['appointment_date']} at {rescheduled_record['time_slot']} IST."
+            ),
+            customer_name=rescheduled_record.get("customer_name"),
+            customer_phone=rescheduled_record.get("customer_phone") or phone_in_msg,
+            service_requested=rescheduled_record.get("service"),
+            lead_status="Booked",
+            save_lead=True,
+            lead_summary=rescheduled_record.get("summary"),
+        )
+
+    cancelled_record = tool_state.get("cancelled_record")
+    if cancelled_record and cancelled_record.get("success"):
+        return ReceptionistAIResponse(
+            reply_text=(
+                f"Your appointment #{cancelled_record['appointment_id']} for "
+                f"{cancelled_record['service']} has been cancelled."
+            ),
+            customer_name=cancelled_record.get("customer_name"),
+            customer_phone=cancelled_record.get("customer_phone") or phone_in_msg,
+            service_requested=cancelled_record.get("service"),
+            lead_status="Inquiry",
+            save_lead=bool(phone_in_msg),
+            lead_summary=cancelled_record.get("summary"),
+        )
+
+    msg_lower = (message or "").lower()
+    matched_service: Optional[dict[str, Any]] = None
+    for svc in services:
+        svc_name = str(svc.get("name", ""))
+        words = [w for w in re.sub(r"[^\w\s]", " ", svc_name.lower()).split() if len(w) > 3]
+        if svc_name.lower() in msg_lower or any(w in msg_lower for w in words):
+            matched_service = svc
+            break
+
+    if any(k in msg_lower for k in ("slot", "book", "available", "availability", "appointment", "tomorrow", "today")):
+        ist_now = now_in_ist()
+        target_dt = ist_now + timedelta(days=1) if "tomorrow" in msg_lower else ist_now
+        target_str = target_dt.strftime("%Y-%m-%d")
+        slots: list[str] = []
+        if db is not None:
+            slots = scheduler_get_available_slots(business["id"], target_str, db=db, now_ist=ist_now)
+        else:
+            with SessionLocal() as local_db:
+                slots = scheduler_get_available_slots(business["id"], target_str, db=local_db, now_ist=ist_now)
+        if slots:
+            sample_slots = ", ".join(slots[:4])
+            reply_text = (
+                f"Available slots on {target_str} at {name}: {sample_slots}. "
+                "Please share your name, service, and 10-digit mobile number to confirm."
+            )
+        else:
+            reply_text = (
+                f"No slots remain on {target_str} at {name} (hours {open_t}–{close_t}). "
+                "Would you like me to check tomorrow or arrange a callback?"
+            )
+        return ReceptionistAIResponse(
+            reply_text=reply_text,
+            customer_phone=phone_in_msg,
+            service_requested=matched_service.get("name") if matched_service else None,
+            lead_status="Ready to Book" if phone_in_msg else "Inquiry",
+            save_lead=bool(phone_in_msg),
+            lead_summary=f"Local schedule fallback for {target_str}.",
+        )
+
+    if matched_service is not None:
+        return ReceptionistAIResponse(
+            reply_text=(
+                f"{matched_service['name']} at {name} costs ₹{matched_service['price_inr']} "
+                f"({matched_service.get('duration_mins', 30)} mins). Would you like to check available slots?"
+            ),
+            customer_phone=phone_in_msg,
+            service_requested=matched_service["name"],
+            lead_status="Ready to Book" if phone_in_msg else "Inquiry",
+            save_lead=bool(phone_in_msg),
+            lead_summary=f"Asked about {matched_service['name']}.",
+        )
+
+    top_services = ", ".join(
+        f"{svc['name']} (₹{svc['price_inr']})" for svc in services[:3]
+    )
+    if any(k in msg_lower for k in ("price", "cost", "fee", "service")):
+        reply_text = (
+            f"Popular services at {name} include {top_services}. "
+            "Which service would you like to book?"
+        )
+    else:
+        reply_text = (
+            f"{name} is open {open_t}–{close_t} and offers {top_services}. "
+            "Share your service, preferred time, and 10-digit mobile number to book."
+        )
+    return ReceptionistAIResponse(
+        reply_text=reply_text,
+        customer_phone=phone_in_msg,
+        lead_status="Inquiry",
+        save_lead=bool(phone_in_msg),
+        lead_summary=f"Local FAQ fallback: {message[:100]}",
+    )
 
 
 def is_omniroute_configured() -> bool:
@@ -77,16 +544,21 @@ def is_ai_configured() -> bool:
     return is_omniroute_configured() or is_gemini_configured()
 
 
-def _create_genai_client(api_key: str) -> tuple[genai.Client, httpx.Client]:
+def _create_genai_client(
+    api_key: str,
+    *,
+    timeout_seconds: float = GEMINI_TIMEOUT_SECONDS,
+) -> tuple[genai.Client, httpx.Client]:
     """Create a Gemini client using a non-keepalive httpx.Client to avoid WinError 10054."""
     http_client = httpx.Client(
         limits=httpx.Limits(max_keepalive_connections=0, max_connections=10),
-        timeout=httpx.Timeout(25.0, connect=10.0),
+        timeout=httpx.Timeout(timeout_seconds, connect=min(timeout_seconds, 4.5)),
     )
     client = genai.Client(
         api_key=api_key,
         http_options=types.HttpOptions(
             httpx_client=http_client,
+            timeout=int(timeout_seconds * 1000),
             headers={"Connection": "close"},
         ),
     )
@@ -583,24 +1055,28 @@ def _execute_tool_call(
     callables: dict[str, Callable[..., dict[str, Any]]],
     tool_name: str,
     raw_arguments: Optional[str],
-) -> str:
+) -> tuple[str, dict[str, Any]]:
     """Safely invoke a local scheduler tool from OpenAI tool-call arguments."""
     fn = callables.get(tool_name)
     if fn is None:
-        return json.dumps({"error": f"Unknown tool '{tool_name}'."})
+        err = {"error": f"Unknown tool '{tool_name}'."}
+        return json.dumps(err), err
 
     try:
         kwargs = json.loads(raw_arguments or "{}")
         if not isinstance(kwargs, dict):
-            return json.dumps({"error": "Tool arguments must be a JSON object."})
+            err = {"error": "Tool arguments must be a JSON object."}
+            return json.dumps(err), err
         output = fn(**kwargs)
-        return json.dumps(output, ensure_ascii=False)
+        return json.dumps(output, ensure_ascii=False), output
     except Exception as exc:
-        return json.dumps({"error": f"Tool execution error: {exc}"}, ensure_ascii=False)
+        err = {"error": f"Tool execution error: {exc}"}
+        return json.dumps(err, ensure_ascii=False), err
 
 
 def _run_omniroute_turn(
     *,
+    business: dict[str, Any],
     base_url: str,
     api_key: str,
     model_name: str,
@@ -611,13 +1087,8 @@ def _run_omniroute_turn(
     callables: dict[str, Callable[..., dict[str, Any]]],
     openai_tools: list[dict[str, Any]],
 ) -> tuple[str, ReceptionistAIResponse]:
-    """Run OpenAI-compatible tool calling via OmniRoute without mixing tools + response_format."""
-    client = OpenAI(
-        base_url=base_url,
-        api_key=api_key,
-        timeout=12.0,
-        max_retries=0,
-    )
+    """Run single-pass OpenAI-compatible tool calling via pooled OmniRoute client."""
+    client = _get_openai_client(base_url, api_key)
 
     compact_example = (
         '{"reply_text": "...", "customer_name": null, "customer_phone": null, '
@@ -627,132 +1098,60 @@ def _run_omniroute_turn(
     single_pass_system = (
         f"{system_instruction}\n\n"
         "COMPACT JSON OUTPUT FORMAT:\n"
-        "First execute any needed scheduler tool calls. When ready to answer the customer, "
-        "return ONLY a single valid JSON object (no markdown fences) matching this shape:\n"
+        "If all details for a booking, reschedule, cancellation, or slot check are present, "
+        "call the matching scheduler tool immediately (call `book_appointment` directly once name, "
+        "10-digit phone, service, date, and time are known—it checks availability atomically). "
+        "Otherwise return ONLY a single valid JSON object (no markdown fences) matching:\n"
         f"{compact_example}\n"
         'Allowed `lead_status` values: "Inquiry", "Ready to Book", "Booked", "Needs Human".\n'
         "Keep `reply_text` to 1 to 2 crisp sentences (under 30 words)."
     )
 
     messages = _build_openai_messages(single_pass_system, history, message)
-    final_content = ""
 
-    # Never combine response_format={"type": "json_object"} with tools on the same request.
-    for _ in range(MAX_TOOL_ITERATIONS):
-        completion = client.chat.completions.create(
-            model=model_name,
-            messages=messages,
-            tools=openai_tools,
-            tool_choice="auto",
-            temperature=0.25,
-            max_tokens=260,
-        )
+    # Single-pass completion: never combine response_format with tools, and format
+    # tool results directly without making a second round-trip LLM call.
+    completion = client.chat.completions.create(
+        model=model_name,
+        messages=messages,
+        tools=openai_tools,
+        tool_choice="auto",
+        temperature=0.25,
+        max_tokens=260,
+    )
 
-        choice_msg = completion.choices[0].message
-        tool_calls = getattr(choice_msg, "tool_calls", None) or []
+    choice_msg = completion.choices[0].message
+    tool_calls = getattr(choice_msg, "tool_calls", None) or []
 
-        if not tool_calls:
-            final_content = (getattr(choice_msg, "content", None) or "").strip()
-            break
-
-        messages.append(
-            {
-                "role": "assistant",
-                "content": getattr(choice_msg, "content", None) or "",
-                "tool_calls": [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {
-                            "name": tc.function.name,
-                            "arguments": tc.function.arguments,
-                        },
-                    }
-                    for tc in tool_calls
-                ],
-            }
-        )
+    if tool_calls:
+        executed_tools: list[tuple[str, dict[str, Any]]] = []
         for tc in tool_calls:
-            tool_output = _execute_tool_call(
+            _, parsed_out = _execute_tool_call(
                 callables,
                 tc.function.name,
                 tc.function.arguments,
             )
-            messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": tc.id,
-                    "content": tool_output,
-                }
-            )
-    else:
-        raise AIServiceError("OmniRoute tool-calling loop exceeded maximum iterations.")
-
-    if final_content:
-        try:
-            parsed = _validate_ai_json(final_content)
-            return parsed.reply_text.strip(), parsed
-        except Exception:
-            pass
-
-    # Retry once WITHOUT tools (safe to use response_format here) if content was empty,
-    # truncated JSON, or plain conversational text.
-    is_truncated_or_empty = (not final_content) or final_content.lstrip().startswith("{")
-    if is_truncated_or_empty:
-        retry_prompt = (
-            f"Customer message: {message}\n"
-            f"Scheduler tool results already executed: {json.dumps(tool_state['tool_trace'], ensure_ascii=False)}\n"
-            "Respond to the customer now using the compact JSON object format with 1 to 2 short sentences in `reply_text`."
+            executed_tools.append((tc.function.name, parsed_out))
+        formatted = _format_tool_turn_response(
+            business=business,
+            message=message,
+            tool_state=tool_state,
+            executed_tools=executed_tools,
         )
-    else:
-        retry_prompt = (
-            "Convert this assistant reply into the required compact JSON object.\n"
-            f"Latest customer message: {message}\n"
-            f"Assistant reply (preserve as reply_text): {final_content}\n"
-            f"Scheduler tool results executed: {json.dumps(tool_state['tool_trace'], ensure_ascii=False)}"
-        )
+        return formatted.reply_text, formatted
 
-    retry_messages = _build_openai_messages(single_pass_system, history, retry_prompt)
-    try:
-        retry_resp = client.chat.completions.create(
-            model=model_name,
-            messages=retry_messages,
-            response_format={"type": "json_object"},
-            temperature=0.25,
-            max_tokens=260,
-        )
-    except openai.BadRequestError:
-        retry_resp = client.chat.completions.create(
-            model=model_name,
-            messages=retry_messages,
-            temperature=0.25,
-            max_tokens=260,
-        )
-
-    raw_json = (getattr(retry_resp.choices[0].message, "content", None) or "").strip()
-    if not raw_json:
-        if not is_truncated_or_empty and final_content:
-            fallback_parsed = ReceptionistAIResponse(
-                reply_text=final_content,
-                lead_status="Inquiry",
-                save_lead=False,
-            )
-            return final_content, fallback_parsed
-        raise AIServiceError("OmniRoute returned an empty response after retry.")
+    final_content = (getattr(choice_msg, "content", None) or "").strip()
+    if not final_content:
+        raise AIServiceError("OmniRoute returned an empty response.")
 
     try:
-        parsed = _validate_ai_json(raw_json)
+        parsed = _validate_ai_json(final_content)
     except Exception as exc:
-        if not is_truncated_or_empty and final_content:
-            fallback_parsed = ReceptionistAIResponse(
-                reply_text=final_content,
-                lead_status="Inquiry",
-                save_lead=False,
-            )
-            return final_content, fallback_parsed
-        raise AIServiceError(f"Failed to parse OmniRoute structured JSON: {exc}") from exc
+        raise AIServiceError(f"OmniRoute returned invalid structured JSON: {exc}") from exc
 
-    reply_out = parsed.reply_text.strip() or ("" if is_truncated_or_empty else final_content)
+    reply_out = parsed.reply_text.strip()
+    if not reply_out:
+        raise AIServiceError("OmniRoute returned empty reply_text.")
     return reply_out, parsed
 
 
@@ -765,11 +1164,12 @@ def _run_gemini_turn(
     message: str,
     tool_state: dict[str, Any],
     callables: dict[str, Callable[..., dict[str, Any]]],
+    max_attempts: int = MAX_API_ATTEMPTS,
 ) -> tuple[str, ReceptionistAIResponse]:
-    """Run 2-step direct Google Gemini SDK fallback flow."""
+    """Run 2-step direct Google Gemini SDK fallback flow with strict 4.5s timeout."""
     tools = list(callables.values())
     contents = _build_contents(history, message)
-    client, http_client = _create_genai_client(api_key)
+    client, http_client = _create_genai_client(api_key, timeout_seconds=GEMINI_TIMEOUT_SECONDS)
     try:
         try:
             tool_response = _call_with_retry(
@@ -783,7 +1183,8 @@ def _run_gemini_turn(
                         temperature=0.25,
                         max_output_tokens=260,
                     ),
-                )
+                ),
+                max_attempts=max_attempts,
             )
         except Exception as exc:
             raise AIServiceError(f"Gemini API request failed during tool turn: {exc}") from exc
@@ -809,7 +1210,8 @@ def _run_gemini_turn(
                         response_schema=ReceptionistAIResponse,
                         temperature=0.0,
                     ),
-                )
+                ),
+                max_attempts=max_attempts,
             )
             parsed = _parse_structured_response(structured_response)
         except Exception as exc:
@@ -830,7 +1232,31 @@ def generate_receptionist_reply(
     db: Optional[Session] = None,
     session_id: Optional[str] = None,
 ) -> ReceptionistTurnResult:
-    """Route chat via OmniRoute (`receptionist-chain`) with automatic Gemini SDK fallback."""
+    """Route chat with greeting fast-path, pooled OmniRoute, and 1-shot Gemini/local fallback."""
+    if _is_simple_greeting(message):
+        business_name = business.get("name", "our clinic")
+        return ReceptionistTurnResult(
+            reply_text=(
+                f"Namaste! Welcome to {business_name}. "
+                "How can I assist you with appointments or services today?"
+            ),
+            customer_name=None,
+            customer_phone=None,
+            service_requested=None,
+            lead_status="Inquiry",
+            save_lead=False,
+            lead_summary=None,
+            execution_path="greeting_fast_path",
+        )
+
+    slot_query_date = _detect_slot_availability_date(message)
+    if slot_query_date is not None:
+        return _run_slot_availability_fast_path(
+            business=business,
+            target_date=slot_query_date,
+            db=db,
+        )
+
     load_dotenv(BASE_DIR / ".env")
 
     omniroute_api_key = os.getenv("OMNIROUTE_API_KEY", "").strip()
@@ -862,11 +1288,13 @@ def generate_receptionist_reply(
     )
 
     assistant_text = ""
+    execution_path = "omniroute"
     result: ReceptionistAIResponse
 
     if has_omniroute:
         try:
             assistant_text, result = _run_omniroute_turn(
+                business=business,
                 base_url=omniroute_base_url,
                 api_key=omniroute_api_key,
                 model_name=omniroute_model,
@@ -877,19 +1305,41 @@ def generate_receptionist_reply(
                 callables=callables,
                 openai_tools=openai_tools,
             )
-        except Exception as exc:
-            if not has_gemini:
-                raise AIServiceError(f"OmniRoute request failed: {exc}") from exc
-            assistant_text, result = _run_gemini_turn(
-                api_key=gemini_api_key,
-                model_name=gemini_model,
-                system_instruction=system_instruction,
-                history=history,
-                message=message,
-                tool_state=tool_state,
-                callables=callables,
-            )
+            execution_path = "omniroute"
+        except Exception:
+            if has_gemini:
+                try:
+                    assistant_text, result = _run_gemini_turn(
+                        api_key=gemini_api_key,
+                        model_name=gemini_model,
+                        system_instruction=system_instruction,
+                        history=history,
+                        message=message,
+                        tool_state=tool_state,
+                        callables=callables,
+                        max_attempts=1,
+                    )
+                    execution_path = "gemini_fallback"
+                except Exception:
+                    result = _build_local_fallback_reply(
+                        business=business,
+                        message=message,
+                        db=db,
+                        tool_state=tool_state,
+                    )
+                    assistant_text = result.reply_text
+                    execution_path = "local_fallback"
+            else:
+                result = _build_local_fallback_reply(
+                    business=business,
+                    message=message,
+                    db=db,
+                    tool_state=tool_state,
+                )
+                assistant_text = result.reply_text
+                execution_path = "local_fallback"
     else:
+        execution_path = "gemini_direct"
         assistant_text, result = _run_gemini_turn(
             api_key=gemini_api_key,
             model_name=gemini_model,
@@ -954,4 +1404,5 @@ def generate_receptionist_reply(
         confirmation_id=tool_state.get("confirmation_id"),
         rescheduled_record=tool_state.get("rescheduled_record"),
         cancelled_record=cancelled_record,
+        execution_path=execution_path,
     )
